@@ -13,7 +13,21 @@ import time
 from datetime import datetime
 from typing import Dict, List, Optional, Tuple
 
+import socket
+
 import requests
+
+# The host network has no IPv6 route, and the main map search host
+# resolves to IPv6 first, which fails as "Network is unreachable".
+# Force IPv4 for every outbound connection this app makes.
+_real_getaddrinfo = socket.getaddrinfo
+
+
+def _ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    return _real_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
+
+
+socket.getaddrinfo = _ipv4_getaddrinfo
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -23,6 +37,8 @@ NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OVERPASS_URLS = [
     "https://overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.nchc.org.tw/api/interpreter",
+    "https://overpass.openstreetmap.fr/api/interpreter",
 ]
 
 DEFAULT_LIMIT = 25
