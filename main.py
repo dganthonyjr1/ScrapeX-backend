@@ -17,6 +17,7 @@ import requests
 
 from universal_scraper import UniversalBusinessScraper
 from finder import BusinessFinder
+from verify import verify_record
 from directory_scraper import DirectoryScraper
 from integrated_scraper import IntegratedScrapingPipeline
 from batch_processor import BatchProcessor
@@ -65,17 +66,30 @@ class ScrapeRequest(BaseModel):
     url: str
     business_name: Optional[str] = None
     business_type: Optional[str] = None
+    verify: bool = False
 
 class BulkScrapeRequest(BaseModel):
     """Request to scrape multiple businesses"""
     urls: List[str]
     business_type: Optional[str] = None
+    verify: bool = False
 
 class FindRequest(BaseModel):
     """Request to find businesses by trade and town"""
     trade: str
     place: str
     limit: Optional[int] = 25
+    verify: bool = False
+
+class VerifyRequest(BaseModel):
+    """Request to verify the contact details on a record.
+
+    Give either a record (a dict in the shape the scrape and find
+    doors return) or a job_id for a finished job in this service,
+    whose records get verified and carry the blocks from then on.
+    """
+    record: Optional[Dict] = None
+    job_id: Optional[str] = None
 
 class DirectoryScrapeRequest(BaseModel):
     """Request to scrape a business directory"""
@@ -115,6 +129,27 @@ def generate_job_id() -> str:
     return f"job_{job_counter:06d}"
 
 
+def _attach_verification(record: Dict) -> Dict:
+    """
+    Attach the free verification block to one business record.
+    Verification must never break a proven door: if the checks
+    themselves fail, the record carries that plainly instead of
+    taking the job down with it.
+    """
+    if not isinstance(record, dict):
+        return record
+    try:
+        record['verification'] = verify_record(record)
+    except Exception as e:
+        logger.error(f"Verification failed for one record: {str(e)}")
+        record['verification'] = {
+            'method': 'free local checks',
+            'status': 'error',
+            'error': f'verification itself failed: {str(e)}',
+        }
+    return record
+
+
 @app.get("/")
 async def root():
     """Root endpoint"""
@@ -127,6 +162,7 @@ async def root():
             "scrape_directory": "/api/v1/scrape-directory",
             "bulk_scrape": "/api/v1/bulk-scrape",
             "find": "/api/v1/find",
+            "verify": "/api/v1/verify",
             "analyze": "/api/v1/analyze",
             "call": "/api/v1/call",
             "jobs": "/api/v1/jobs",
@@ -196,7 +232,8 @@ async def scrape_business(request: ScrapeRequest, background_tasks: BackgroundTa
             _process_scrape_job,
             job_id,
             request.url,
-            request.business_type
+            request.business_type,
+            request.verify
         )
         
         return {
@@ -242,7 +279,8 @@ async def bulk_scrape(request: BulkScrapeRequest, background_tasks: BackgroundTa
             _process_bulk_scrape_job,
             job_id,
             request.urls,
-            request.business_type
+            request.business_type,
+            request.verify
         )
         
         return {
@@ -295,7 +333,8 @@ async def find_businesses(request: FindRequest, background_tasks: BackgroundTask
             job_id,
             request.trade,
             request.place,
-            request.limit
+            request.limit,
+            request.verify
         )
 
         return {
@@ -307,6 +346,75 @@ async def find_businesses(request: FindRequest, background_tasks: BackgroundTask
     except Exception as e:
         logger.error(f"Failed to start find job: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def _job_records(job: Dict) -> List[Dict]:
+    """Every business record a finished job holds, wherever its
+    shape keeps them: a single scrape keeps one record in result,
+    bulk keeps a list in results, find and directory keep their
+    businesses inside result (and find mirrors them in results)."""
+    records: List[Dict] = []
+    seen = set()
+
+    def add(candidate):
+        if isinstance(candidate, dict) and id(candidate) not in seen:
+            seen.add(id(candidate))
+            records.append(candidate)
+
+    result = job.get('result')
+    if isinstance(result, dict):
+        businesses = result.get('businesses')
+        if isinstance(businesses, list) and businesses:
+            for business in businesses:
+                add(business)
+        elif any(k in result for k in ('phone', 'email', 'business_name', 'name')):
+            add(result)
+    results = job.get('results')
+    if isinstance(results, list):
+        for item in results:
+            add(item)
+    return records
+
+
+@app.post("/api/v1/verify")
+async def verify_details(request: VerifyRequest):
+    """
+    Grade the contact details on a business record with free, local
+    checks: email address shape, whether the domain takes mail,
+    throwaway domains, role boxes, and phone number patterns against
+    the numbering plans. No mailbox is probed and no number is rung.
+
+    Give a record, and the same record comes back with a
+    "verification" block on it. Give a job_id for a finished job,
+    and every record that job holds gets its block, written onto
+    the job itself so GET /api/v1/jobs/{job_id} shows them too.
+    """
+    if request.record is not None:
+        record = dict(request.record)
+        _attach_verification(record)
+        return record
+
+    if request.job_id:
+        job = jobs_db.get(request.job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Job {request.job_id} not found")
+        if job.get('status') == 'processing':
+            raise HTTPException(
+                status_code=409,
+                detail="That job is still processing; verify it once it finishes"
+            )
+        records = _job_records(job)
+        for record in records:
+            _attach_verification(record)
+        return {
+            'job_id': request.job_id,
+            'type': job.get('type'),
+            'job_status': job.get('status'),
+            'verified_count': len(records),
+            'records': records,
+        }
+
+    raise HTTPException(status_code=400, detail="Give a record or a job_id")
 
 
 @app.post("/api/v1/scrape-directory")
@@ -590,11 +698,13 @@ async def _initiate_retell_call(business_name: str, phone_number: str) -> Dict:
 
 
 # Background task functions
-async def _process_scrape_job(job_id: str, url: str, business_type: Optional[str] = None):
+async def _process_scrape_job(job_id: str, url: str, business_type: Optional[str] = None, verify: bool = False):
     """Process scrape job in background with automated calling"""
     try:
         # Scrape the business
         result = scraper.scrape_business(url, business_type)
+        if verify:
+            _attach_verification(result)
         jobs_db[job_id]['status'] = 'completed'
         jobs_db[job_id]['result'] = result
         logger.info(f"Scrape job {job_id} completed")
@@ -639,10 +749,13 @@ async def _process_scrape_job(job_id: str, url: str, business_type: Optional[str
         logger.error(f"Scrape job {job_id} failed: {str(e)}")
 
 
-async def _process_bulk_scrape_job(job_id: str, urls: List[str], business_type: Optional[str] = None):
+async def _process_bulk_scrape_job(job_id: str, urls: List[str], business_type: Optional[str] = None, verify: bool = False):
     """Process bulk scrape job in background"""
     try:
         results = [scraper.scrape_business(u, business_type) for u in urls]
+        if verify:
+            for record in results:
+                _attach_verification(record)
         jobs_db[job_id]['status'] = 'completed'
         jobs_db[job_id]['results'] = results
         jobs_db[job_id]['processed'] = len(results)
@@ -653,10 +766,13 @@ async def _process_bulk_scrape_job(job_id: str, urls: List[str], business_type: 
         logger.error(f"Bulk scrape job {job_id} failed: {str(e)}")
 
 
-async def _process_find_job(job_id: str, trade: str, place: str, limit: Optional[int] = 25):
+async def _process_find_job(job_id: str, trade: str, place: str, limit: Optional[int] = 25, verify: bool = False):
     """Process find job in background"""
     try:
         result = finder.find_businesses(trade, place, limit=limit)
+        if verify and isinstance(result, dict):
+            for business in result.get('businesses', []):
+                _attach_verification(business)
         if result.get('status') == 'failed':
             jobs_db[job_id]['status'] = 'failed'
             jobs_db[job_id]['error'] = result.get('error')
