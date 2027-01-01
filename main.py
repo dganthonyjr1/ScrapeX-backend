@@ -6,7 +6,7 @@ FastAPI application for healthcare facility scraping, analysis, and autonomous c
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 from typing import List, Optional, Dict
 from datetime import datetime
@@ -18,7 +18,8 @@ import requests
 from universal_scraper import UniversalBusinessScraper
 from finder import BusinessFinder
 from verify import verify_record
-from push import client_from_env, pipeline_configured, push_records, PushNotConnected
+from push import client_from_env, pipeline_configured, push_records, PushNotConnected, PushError
+from club import basilio_client_from_env, basilio_configured, join_club, ClubNotConnected
 from directory_scraper import DirectoryScraper
 from integrated_scraper import IntegratedScrapingPipeline
 from batch_processor import BatchProcessor
@@ -105,6 +106,21 @@ class PushRequest(BaseModel):
     records: Optional[List[Dict]] = None
     source: Optional[str] = None
 
+class ClubSignupRequest(BaseModel):
+    """One loyalty club signup, exactly as Rosa's site form sends it.
+
+    Every field is optional here on purpose: the form can send any
+    of them blank, and the door answers with a plain 400 reason
+    (a name and a phone are what a member needs) instead of a
+    framework error the site cannot show anyone.
+    """
+    name: Optional[str] = None
+    lastname: Optional[str] = None
+    phone: Optional[str] = None
+    email: Optional[str] = None
+    memberCode: Optional[str] = None
+    lang: Optional[str] = None
+
 class DirectoryScrapeRequest(BaseModel):
     """Request to scrape a business directory"""
     directory_url: str
@@ -178,6 +194,7 @@ async def root():
             "find": "/api/v1/find",
             "verify": "/api/v1/verify",
             "push": "/api/v1/push",
+            "club_signup": "/api/v1/club-signup",
             "analyze": "/api/v1/analyze",
             "call": "/api/v1/call",
             "jobs": "/api/v1/jobs",
@@ -198,7 +215,8 @@ async def health_check():
             "scraper": "ready",
             "analyzer": "ready",
             "call_manager": "ready",
-            "pipeline": "ready" if pipeline_configured() else "not connected"
+            "pipeline": "ready" if pipeline_configured() else "not connected",
+            "club_signup": "ready" if basilio_configured() else "not connected"
         }
     }
 
@@ -491,6 +509,61 @@ async def push_to_pipeline(request: PushRequest):
         'connected': True,
         'job_id': request.job_id,
         **outcome,
+    }
+
+
+@app.post("/api/v1/club-signup")
+async def club_signup(request: ClubSignupRequest):
+    """
+    Join Rosa's loyalty club. Her site form posts one signup here
+    (name, lastname, phone, email, memberCode, lang), and the member
+    is upserted into Barbería Basilio's own HighLevel location as a
+    contact carrying the club-de-lealtad tag. This door is the free
+    replacement for the premium inbound webhook workflow: our own
+    pipe, the HighLevel API, no premium trigger anywhere.
+
+    The search runs before any create, by phone and then by email,
+    so joining twice updates the member instead of duplicating them.
+    The member code is not stored in HighLevel (there is no field
+    for it); it comes back in the answer so the site can show the
+    member their code. Contacts and tags only: no message is sent
+    and nobody is enrolled in anything.
+
+    The connection rides on the GHL_BASILIO_TOKEN environment
+    variable, a token for Rosa's location only. With no token set,
+    the door answers "not connected" and nothing is attempted. A
+    signup with no name or no usable phone gets a 400 with the
+    reason. Cross origin calls from barberiabasilio.com ride the
+    app's CORS middleware, which already covers every door.
+    """
+    try:
+        client = basilio_client_from_env()
+    except ClubNotConnected as e:
+        return {
+            'status': 'not_connected',
+            'connected': False,
+            'message': str(e),
+            'hint': (
+                'Set GHL_BASILIO_TOKEN on the service (a Private '
+                'Integration in the Barbería Basilio location, contacts '
+                'view and edit scopes), then try again.'
+            ),
+        }
+
+    try:
+        outcome = join_club(request.dict(), client)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except PushError as e:
+        return JSONResponse(
+            status_code=502,
+            content={'status': 'failed', 'reason': str(e)},
+        )
+
+    return {
+        'status': 'joined',
+        'contact_id': outcome['contact_id'],
+        'memberCode': outcome['member_code'],
     }
 
 
