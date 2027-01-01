@@ -16,6 +16,7 @@ import os
 import requests
 
 from universal_scraper import UniversalBusinessScraper
+from finder import BusinessFinder
 from directory_scraper import DirectoryScraper
 from integrated_scraper import IntegratedScrapingPipeline
 from batch_processor import BatchProcessor
@@ -49,6 +50,7 @@ app.add_middleware(
 # Initialize services
 # Version: 2.0 - Automated Calling with Universal Scraper
 scraper = UniversalBusinessScraper()
+finder = BusinessFinder(scraper=scraper)
 directory_scraper = DirectoryScraper()
 integrated_pipeline = IntegratedScrapingPipeline(max_workers=5)
 batch_processor = BatchProcessor(batch_size=50, max_workers=5)
@@ -68,6 +70,12 @@ class BulkScrapeRequest(BaseModel):
     """Request to scrape multiple businesses"""
     urls: List[str]
     business_type: Optional[str] = None
+
+class FindRequest(BaseModel):
+    """Request to find businesses by trade and town"""
+    trade: str
+    place: str
+    limit: Optional[int] = 25
 
 class DirectoryScrapeRequest(BaseModel):
     """Request to scrape a business directory"""
@@ -118,6 +126,7 @@ async def root():
             "scrape": "/api/v1/scrape",
             "scrape_directory": "/api/v1/scrape-directory",
             "bulk_scrape": "/api/v1/bulk-scrape",
+            "find": "/api/v1/find",
             "analyze": "/api/v1/analyze",
             "call": "/api/v1/call",
             "jobs": "/api/v1/jobs",
@@ -244,6 +253,59 @@ async def bulk_scrape(request: BulkScrapeRequest, background_tasks: BackgroundTa
         
     except Exception as e:
         logger.error(f"Failed to start bulk scrape job: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/v1/find")
+async def find_businesses(request: FindRequest, background_tasks: BackgroundTasks):
+    """
+    Find businesses by trade and town on the map (OpenStreetMap).
+    No list of addresses needed: the finder discovers them, and the
+    ones with a website are run through the site scraper.
+
+    Args:
+        request: FindRequest with trade, place, and an optional limit
+            (default 25, hard cap 100)
+
+    Returns:
+        Job ID for tracking
+    """
+    try:
+        job_id = generate_job_id()
+
+        # Create job record
+        jobs_db[job_id] = {
+            'id': job_id,
+            'type': 'find',
+            'status': 'processing',
+            'created_at': datetime.now().isoformat(),
+            'trade': request.trade,
+            'place': request.place,
+            'limit': request.limit,
+            'total_found': 0,
+            'processed': 0,
+            'results': [],
+            'result': None,
+            'error': None
+        }
+
+        # Process in background
+        background_tasks.add_task(
+            _process_find_job,
+            job_id,
+            request.trade,
+            request.place,
+            request.limit
+        )
+
+        return {
+            'job_id': job_id,
+            'status': 'processing',
+            'message': f'Find job started for {request.trade} in {request.place}'
+        }
+
+    except Exception as e:
+        logger.error(f"Failed to start find job: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -589,6 +651,26 @@ async def _process_bulk_scrape_job(job_id: str, urls: List[str], business_type: 
         jobs_db[job_id]['status'] = 'failed'
         jobs_db[job_id]['error'] = str(e)
         logger.error(f"Bulk scrape job {job_id} failed: {str(e)}")
+
+
+async def _process_find_job(job_id: str, trade: str, place: str, limit: Optional[int] = 25):
+    """Process find job in background"""
+    try:
+        result = finder.find_businesses(trade, place, limit=limit)
+        if result.get('status') == 'failed':
+            jobs_db[job_id]['status'] = 'failed'
+            jobs_db[job_id]['error'] = result.get('error')
+        else:
+            jobs_db[job_id]['status'] = 'completed'
+            jobs_db[job_id]['result'] = result
+            jobs_db[job_id]['results'] = result.get('businesses', [])
+            jobs_db[job_id]['total_found'] = result.get('total_found', 0)
+            jobs_db[job_id]['processed'] = result.get('returned', 0)
+        logger.info(f"Find job {job_id} finished")
+    except Exception as e:
+        jobs_db[job_id]['status'] = 'failed'
+        jobs_db[job_id]['error'] = str(e)
+        logger.error(f"Find job {job_id} failed: {str(e)}")
 
 
 async def _process_directory_scrape_job(job_id: str, directory_url: str, 
