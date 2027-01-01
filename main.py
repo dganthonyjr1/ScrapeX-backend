@@ -580,7 +580,7 @@ async def _process_scrape_job(job_id: str, url: str, business_type: Optional[str
 async def _process_bulk_scrape_job(job_id: str, urls: List[str], business_type: Optional[str] = None):
     """Process bulk scrape job in background"""
     try:
-        results = scraper.scrape_multiple_businesses(urls)
+        results = [scraper.scrape_business(u, business_type) for u in urls]
         jobs_db[job_id]['status'] = 'completed'
         jobs_db[job_id]['results'] = results
         jobs_db[job_id]['processed'] = len(results)
