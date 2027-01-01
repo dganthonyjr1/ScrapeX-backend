@@ -18,6 +18,7 @@ import requests
 from universal_scraper import UniversalBusinessScraper
 from finder import BusinessFinder
 from verify import verify_record
+from push import client_from_env, pipeline_configured, push_records, PushNotConnected
 from directory_scraper import DirectoryScraper
 from integrated_scraper import IntegratedScrapingPipeline
 from batch_processor import BatchProcessor
@@ -91,6 +92,19 @@ class VerifyRequest(BaseModel):
     record: Optional[Dict] = None
     job_id: Optional[str] = None
 
+class PushRequest(BaseModel):
+    """Request to push finished records into the pipeline in HighLevel.
+
+    Give either a job_id for a finished job in this service (every
+    record it holds gets pushed) or a list of records in the shape
+    the scrape, find, and directory doors return. `source` ("find",
+    "scrape", or "directory") overrides where the records say they
+    came from, for the source tag.
+    """
+    job_id: Optional[str] = None
+    records: Optional[List[Dict]] = None
+    source: Optional[str] = None
+
 class DirectoryScrapeRequest(BaseModel):
     """Request to scrape a business directory"""
     directory_url: str
@@ -163,6 +177,7 @@ async def root():
             "bulk_scrape": "/api/v1/bulk-scrape",
             "find": "/api/v1/find",
             "verify": "/api/v1/verify",
+            "push": "/api/v1/push",
             "analyze": "/api/v1/analyze",
             "call": "/api/v1/call",
             "jobs": "/api/v1/jobs",
@@ -182,7 +197,8 @@ async def health_check():
         "services": {
             "scraper": "ready",
             "analyzer": "ready",
-            "call_manager": "ready"
+            "call_manager": "ready",
+            "pipeline": "ready" if pipeline_configured() else "not connected"
         }
     }
 
@@ -415,6 +431,67 @@ async def verify_details(request: VerifyRequest):
         }
 
     raise HTTPException(status_code=400, detail="Give a record or a job_id")
+
+
+@app.post("/api/v1/push")
+async def push_to_pipeline(request: PushRequest):
+    """
+    Land finished records in the pipeline in HighLevel as contacts,
+    tagged with where they came from and how they graded. Contacts
+    and tags only: this door never sends a message, never enrolls
+    anyone in a workflow, and never touches an opportunity.
+
+    Give a job_id for a finished job, and every record it holds is
+    pushed; or give the records themselves. Each record is deduped
+    before it is created (email first, then phone, then name plus
+    address), so pushing the same job twice updates instead of
+    duplicating. A record with no phone and no email is skipped,
+    with the reason "no way to reach them". The answer reports each
+    record as pushed, updated, skipped, or failed, with the reason
+    and the contact id when there is one.
+
+    The connection rides on the GHL_API_TOKEN environment variable
+    (and GHL_LOCATION_ID, defaulting to the SIA Partner location).
+    With no token set, the door answers "not connected" and nothing
+    is attempted.
+    """
+    try:
+        client = client_from_env()
+    except PushNotConnected as e:
+        return {
+            'status': 'not_connected',
+            'connected': False,
+            'message': str(e),
+            'hint': (
+                'Set GHL_API_TOKEN on the service (and GHL_LOCATION_ID '
+                'to change the target location), then try again.'
+            ),
+        }
+
+    job_type = None
+    if request.job_id:
+        job = jobs_db.get(request.job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Job {request.job_id} not found")
+        if job.get('status') == 'processing':
+            raise HTTPException(
+                status_code=409,
+                detail="That job is still processing; push it once it finishes"
+            )
+        records = _job_records(job)
+        job_type = job.get('type')
+    elif request.records is not None:
+        records = request.records
+    else:
+        raise HTTPException(status_code=400, detail="Give a job_id or a list of records")
+
+    outcome = push_records(records, client, source=request.source, job_type=job_type)
+    return {
+        'status': 'completed',
+        'connected': True,
+        'job_id': request.job_id,
+        **outcome,
+    }
 
 
 @app.post("/api/v1/scrape-directory")
